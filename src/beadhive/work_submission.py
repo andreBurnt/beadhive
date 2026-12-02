@@ -7,6 +7,7 @@ each call, keeping ledger and gate state transitions in one boundary without imp
 from __future__ import annotations
 
 import contextlib
+import subprocess
 from pathlib import Path
 
 from . import validation_bypass, work_backup
@@ -678,6 +679,104 @@ def impl__guard_submit_pr_capable(api, entry):
         raise api.typer.Exit(1)
 
 
+_LS_REMOTE_ABSENT = 2  # `git ls-remote --exit-code` exit status when no ref matched
+_NET_TIMEOUT_S = 60  # bounds the ls-remote / fetch so a wedged remote cannot hang a submit
+
+
+def _remote_branch_state(api, hive_dir, remote, branch) -> str:
+    """'present' / 'absent' / 'unknown' for `refs/heads/<branch>` on `remote`. Any ls-remote
+    failure other than "no such ref" is 'unknown' — callers must fail closed on it."""
+    try:
+        res = api.worktree._run_git(
+            [
+                "git",
+                "-C",
+                str(hive_dir),
+                "ls-remote",
+                "--exit-code",
+                remote,
+                f"refs/heads/{branch}",
+            ],
+            check=False,
+            capture=True,
+            timeout=_NET_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return "unknown"
+    if res.returncode == 0:
+        return "present"
+    if res.returncode == _LS_REMOTE_ABSENT:
+        return "absent"
+    return "unknown"
+
+
+def _commits_ahead_of_remote(api, hive_dir, remote, integration, container) -> int:
+    """Commits on local `container` that `<remote>/<integration>` lacks, after a fresh fetch of
+    the integration branch. -1 when the fetch or the count fails (callers fail closed)."""
+    try:
+        fetched = api.worktree._run_git(
+            ["git", "-C", str(hive_dir), "fetch", "--quiet", remote, integration],
+            check=False,
+            capture=True,
+            timeout=_NET_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        return -1
+    if fetched.returncode != 0:
+        return -1
+    res = api.worktree._run_git(
+        ["git", "-C", str(hive_dir), "rev-list", "--count", f"FETCH_HEAD..{container}"],
+        check=False,
+        capture=True,
+    )
+    out = (res.stdout or "").strip()
+    if res.returncode != 0 or not out.isdigit():
+        return -1
+    return int(out)
+
+
+def _published_pr_base(api, cfg, entry, container, integration) -> str:
+    """The base a `gh:pr` PR may name when the bead's integration base is an epic container.
+
+    LINC hotfix (0.41.0+linc3, hq-4zr6): under `review_gate: gh:pr` nothing publishes the local
+    container `wt/bead/epic/<E>`, so `gh pr create --base <container>` fails and strands the bead.
+    A published container stays the base. An unpublished one is replaced by the integration
+    branch ONLY when it holds no commit that `<remote>/<integration>` lacks — otherwise the bead's
+    PR would carry unmerged sibling work onto main, so refuse. Every uncertain answer (ls-remote
+    or fetch failure) refuses too: this guard fails closed, never open."""
+    remote = api.config.push_remote(cfg, entry)
+    hive_dir = api.registry.hive_dir(entry)
+    state = _remote_branch_state(api, hive_dir, remote, container)
+    if state == "present":
+        return container
+    if state != "absent":
+        api.typer.echo(
+            f"✗ cannot tell whether {container} exists on {remote} (ls-remote failed) — refusing "
+            "to guess a PR base; nothing submitted",
+            err=True,
+        )
+        raise api.typer.Exit(1)
+    ahead = _commits_ahead_of_remote(api, hive_dir, remote, integration, container)
+    if ahead != 0:
+        why = (
+            f"cannot compare it with {remote}/{integration}"
+            if ahead < 0
+            else f"it is {ahead} commit(s) ahead of {remote}/{integration}"
+        )
+        api.typer.echo(
+            f"✗ PR base {container} is not on {remote} and {why}; a PR against {integration} would "
+            "carry that unmerged container work — refusing (fail-closed); nothing submitted",
+            err=True,
+        )
+        raise api.typer.Exit(1)
+    api.typer.echo(
+        f"• {container} is not on {remote} and holds nothing {remote}/{integration} lacks — "
+        f"opening the PR against {integration}",
+        err=True,
+    )
+    return integration
+
+
 def impl__open_submit_pr(api, cfg, entry, main, bead, branch):
     """Open — or adopt the already-open — PR for the pushed bead branch and return its
     ``{number, url}`` row. Idempotent across resubmits: an open PR whose head is ``branch`` is
@@ -688,7 +787,10 @@ def impl__open_submit_pr(api, cfg, entry, main, bead, branch):
     if pr:
         api.typer.echo(f"• {api._pr_ref(pr)} already open for {branch} — adopting it")
         return pr
-    base = api.worktree.integration_base(entry, bead, api.config.integration_branch(cfg, entry))
+    integration = api.config.integration_branch(cfg, entry)
+    base = api.worktree.integration_base(entry, bead, integration)
+    if base != integration:
+        base = _published_pr_base(api, cfg, entry, base, integration)
     data = api.bd.show(bead, main) or {}
     title = str(api._first(data, "title") or bead)
     acceptance = api._first(data, "acceptance_criteria", "acceptance") or ""

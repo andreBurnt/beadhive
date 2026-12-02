@@ -22,8 +22,10 @@ from test_work import (
     _commit,
     _git,
     _minted_host_identity,
+    _mol_branch,
     _remote_has,
     _wt,
+    _wt_of,
     fakebd,
     fakegh,
     hive,
@@ -202,3 +204,114 @@ def test_land_refuses_while_the_review_pr_is_open(hive, fakebd, fakegh):
 
     assert fakebd.beads["mr-9"]["status"] != "closed"
     assert len(_open_review(fakebd, "mr-9")) == 1
+
+
+# ---- linc3: a local-only epic container never becomes a PR base (LINC hq-4zr6) -------------
+#
+# Inside a kicked-off epic, `integration_base` resolves the local container `wt/bead/epic/<E>`.
+# Under `review_gate: gh:pr` nothing pushes that container, so `gh pr create --base <container>`
+# failed and the seat was stranded (dawncup-4dx). The fix targets the integration branch instead —
+# but ONLY when the container carries nothing that origin's integration branch lacks, so a bead
+# PR can never drag unmerged sibling commits onto main. Anything else refuses before any gate.
+
+
+def _pushed_main(hive) -> None:
+    _git("push", "-u", "-q", "origin", "main", cwd=hive.main)
+
+
+def _claim_child(hive, fakebd, bead="mr-1.1") -> None:
+    fakebd.seed(bead, title="fix the widget", acceptance_criteria="widget fixed")
+    work.claim(bead=bead, as_="", hive="myrepo")
+    _commit(_wt_of(hive, bead), "fix: the change")
+
+
+def test_contract_local_only_container_level_with_main_targets_main(hive, fakebd, fakegh, capsys):
+    """[contract] container absent on origin, 0 commits ahead of origin/main -> PR base is main."""
+    _ghpr_hive(hive)
+    _pushed_main(hive)
+    _mol_branch(hive, "mr-1")
+    _claim_child(hive, fakebd)
+
+    work.submit(bead="mr-1.1", hive="myrepo")
+
+    assert not _remote_has(hive, "wt/bead/epic/mr-1")
+    (create,) = fakegh.created()
+    assert create[create.index("--base") + 1] == "main"
+    (gate,) = _open_review(fakebd, "mr-1.1")
+    assert gate["await_id"] == "7"
+    assert "not on origin" in capsys.readouterr().err
+
+
+def test_contract_local_only_container_ahead_of_main_refuses(hive, fakebd, fakegh):
+    """[contract] container absent on origin WITH a commit origin/main lacks -> refuse fail-closed:
+    no PR, no gate, review never pending (the bead PR would carry the sibling's commit)."""
+    _ghpr_hive(hive)
+    _pushed_main(hive)
+    _mol_branch(hive, "mr-1", extra_subject="feat: sibling work merged into the container")
+    _claim_child(hive, fakebd)
+
+    with pytest.raises(typer.Exit):
+        work.submit(bead="mr-1.1", hive="myrepo")
+
+    assert fakegh.created() == []
+    assert _open_review(fakebd, "mr-1.1") == []
+    assert fakebd.states.get("mr-1.1", {}).get("review") != "pending"
+
+
+def test_contract_container_on_origin_keeps_container_base(hive, fakebd, fakegh):
+    """[contract] a container that IS published stays the PR base (pre-linc3 behaviour)."""
+    _ghpr_hive(hive)
+    _pushed_main(hive)
+    _mol_branch(hive, "mr-1", extra_subject="feat: sibling work merged into the container")
+    _git("push", "-q", "origin", "wt/bead/epic/mr-1", cwd=hive.main)
+    _claim_child(hive, fakebd)
+
+    work.submit(bead="mr-1.1", hive="myrepo")
+
+    (create,) = fakegh.created()
+    assert create[create.index("--base") + 1] == "wt/bead/epic/mr-1"
+
+
+def test_contract_open_pr_is_adopted_before_any_base_check(hive, fakebd, fakegh):
+    """[contract] an already-open PR is adopted as before, even when the container is ahead."""
+    _ghpr_hive(hive)
+    _pushed_main(hive)
+    _mol_branch(hive, "mr-1", extra_subject="feat: sibling work merged into the container")
+    _claim_child(hive, fakebd)
+    fakegh.prs = [{"number": 12, "url": URL[:-1] + "12", "state": "OPEN", "mergedAt": None}]
+
+    work.submit(bead="mr-1.1", hive="myrepo")
+
+    assert fakegh.created() == []
+    (gate,) = _open_review(fakebd, "mr-1.1")
+    assert gate["await_id"] == "12"
+
+
+def test_contract_unknown_remote_state_refuses(hive, fakebd, fakegh, monkeypatch):
+    """[contract] hostile: when origin cannot say whether the container exists (ls-remote error),
+    refuse rather than guess a base."""
+    from beadhive import work_submission
+
+    _ghpr_hive(hive)
+    _pushed_main(hive)
+    _mol_branch(hive, "mr-1")
+    _claim_child(hive, fakebd)
+    monkeypatch.setattr(work_submission, "_remote_branch_state", lambda *_a, **_k: "unknown")
+
+    with pytest.raises(typer.Exit):
+        work.submit(bead="mr-1.1", hive="myrepo")
+
+    assert fakegh.created() == []
+    assert _open_review(fakebd, "mr-1.1") == []
+
+
+def test_contract_missing_origin_integration_branch_refuses(hive, fakebd, fakegh):
+    """[contract] hostile: origin has no integration branch to compare against -> refuse."""
+    _ghpr_hive(hive)
+    _mol_branch(hive, "mr-1")  # main never pushed
+    _claim_child(hive, fakebd)
+
+    with pytest.raises(typer.Exit):
+        work.submit(bead="mr-1.1", hive="myrepo")
+
+    assert fakegh.created() == []
